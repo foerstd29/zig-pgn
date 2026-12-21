@@ -157,6 +157,24 @@ pub const Parser = struct {
     fn readComment(self: *Parser, allocator: std.mem.Allocator) !Annotation {
         const location = self.location;
         const brace = try self.take() == '{';
+        // Leave refills and budget diagnostics to the scalar path.
+        const buffered = self.reader.buffered();
+        const bytes_left = self.limits.bytes - (self.location.byte - self.begin);
+        const scan = buffered[0..@min(buffered.len, bytes_left, self.limits.token +| 1)];
+        const delimiter = if (brace) std.mem.findScalar(u8, scan, '}') else std.mem.findAny(u8, scan, "\r\n");
+        if (delimiter) |end| {
+            const text = scan[0..end];
+            const consumed = end + @intFromBool(brace);
+            const copy = try allocator.dupe(u8, text);
+            if (std.mem.findScalarLast(u8, text, '\n')) |last| {
+                self.location.line += std.mem.countScalar(u8, text, '\n');
+                self.location.column = consumed - last;
+            } else self.location.column += consumed;
+            self.reader.toss(consumed);
+            self.location.byte += consumed;
+            _ = try self.utf8(copy, location);
+            return if (brace) .{ .brace = copy } else .{ .line = copy };
+        }
         var value: std.ArrayList(u8) = .empty;
         while (try self.peek()) |byte| {
             if (brace and byte == '}') {
@@ -169,13 +187,31 @@ pub const Parser = struct {
         if (brace) return self.fail(location, .invalid_variation);
         return .{ .line = try self.utf8(value.items, location) };
     }
-    fn readWord(self: *Parser, allocator: std.mem.Allocator) ![]const u8 {
-        var value: std.ArrayList(u8) = .empty;
-        while (try self.peek()) |byte| {
-            if (std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "[]{}();$", byte) != null) break;
-            try self.appendByte(allocator, &value, (try self.take()).?);
+    fn wordDelimiter(byte: u8) bool {
+        return switch (byte) {
+            ' ', '\t'...'\r', '[', ']', '{', '}', '(', ')', ';', '$' => true,
+            else => false,
+        };
+    }
+
+    // The token borrows either the reader buffer or scratch; copy it before the next read.
+    fn readWord(self: *Parser, allocator: std.mem.Allocator, scratch: *std.ArrayList(u8)) ![]const u8 {
+        const buffered = self.reader.buffered();
+        const bytes_left = self.limits.bytes - (self.location.byte - self.begin);
+        const scan = buffered[0..@min(buffered.len, @min(bytes_left, self.limits.token) +| 1)];
+        for (scan, 0..) |byte, i| {
+            if (!wordDelimiter(byte)) continue;
+            self.reader.toss(i);
+            self.location.byte += i;
+            self.location.column += i;
+            return scan[0..i];
         }
-        return value.items;
+        scratch.clearRetainingCapacity();
+        while (try self.peek()) |byte| {
+            if (wordDelimiter(byte)) break;
+            try self.appendByte(allocator, scratch, (try self.take()).?);
+        }
+        return scratch.items;
     }
     fn readNag(self: *Parser) !u8 {
         const location = self.location;
@@ -235,10 +271,9 @@ pub const Parser = struct {
         var frame: Frame = .{ .position = game.start, .prior = game.start };
         var stack: std.ArrayList(Frame) = .empty;
         defer stack.deinit(allocator);
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(allocator);
         while (true) {
-            _ = scratch.reset(.retain_capacity);
             try self.skipSpace();
             const location = self.location;
             const byte = (try self.peek()) orelse return self.fail(location, .missing_result);
@@ -275,7 +310,7 @@ pub const Parser = struct {
                 },
                 '[' => return self.fail(location, .missing_result),
                 else => {
-                    var word = try self.readWord(scratch.allocator());
+                    var word = try self.readWord(allocator, &scratch);
                     if (word.len == 0) return self.fail(location, .invalid_move);
                     if (Result.parse(word)) |result| {
                         if (stack.items.len > 0) return self.fail(location, .invalid_variation);
@@ -316,7 +351,10 @@ pub const Parser = struct {
                         }
                     }
                     const move = chess.parseSan(frame.position, word) catch return self.fail(location, .invalid_move);
-                    const san = chess.formatSan(frame.position, move) catch unreachable;
+                    // parseSan already verified the canonical spelling.
+                    var san: chess.San = .{};
+                    @memcpy(san.bytes[0..word.len], word);
+                    san.len = word.len;
                     const index = game.nodes.items.len;
                     try game.nodes.items[frame.current].children.append(arena, index);
                     try game.nodes.append(arena, .{ .move = move, .san = san, .leading = frame.leading });
@@ -376,10 +414,14 @@ fn writeNode(
 pub fn write(game: Game, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     for (game.tags.items) |tag| {
         try writer.print("[{s} \"", .{tag.name});
-        for (tag.value) |byte| {
-            if (byte == '"' or byte == '\\') try writer.writeByte('\\');
-            try writer.writeByte(byte);
+        var start: usize = 0;
+        for (tag.value, 0..) |byte, i| {
+            if (byte != '"' and byte != '\\') continue;
+            try writer.writeAll(tag.value[start..i]);
+            try writer.writeByte('\\');
+            start = i;
         }
+        try writer.writeAll(tag.value[start..]);
         try writer.writeAll("\"]\n");
     }
     if (game.tags.items.len > 0) try writer.writeByte('\n');
@@ -454,5 +496,43 @@ test "reports the failing token and enforces budgets" {
         try std.testing.expectError(error.InvalidPgn, parser.next(std.testing.allocator));
         try std.testing.expectEqual(item[1], parser.diagnostic.?.reason);
         try std.testing.expect(parser.diagnostic.?.location.column > 0);
+    }
+}
+
+test "normalization is identical across refills and retains borrowed canonical SAN" {
+    const allocator = std.testing.allocator;
+    const source = "[Event \"x\\\"y\\\\z\"]\n1.e4!{a\nb} e5 (1... c5) * ;tail";
+    const expected = "[Event \"x\\\"y\\\\z\"]\n\n1. e4 $1 {a\nb} 1... e5 (1... c5 ) * ;tail\n\n\n";
+    for ([_]usize{ 1, 2, 7, 64 }) |size| {
+        var fixed = std.Io.Reader.fixed(source);
+        var buffer: [64]u8 = undefined;
+        var limited = fixed.limited(.unlimited, buffer[0..size]);
+        var parser: Parser = .{ .reader = &limited.interface };
+        var game = (try parser.next(allocator)).?;
+        defer game.deinit();
+        try std.testing.expectEqual(@as(?Game, null), try parser.next(allocator));
+        var written: std.Io.Writer.Allocating = .init(allocator);
+        defer written.deinit();
+        try write(game, &written.writer);
+        try std.testing.expectEqualStrings(expected, written.written());
+    }
+}
+
+test "buffered and split comments report precise token and byte budgets" {
+    for ([_]usize{ 1, 3, 64 }) |size| {
+        const input = "1.e4 {a\nbcd} *";
+        for ([_]struct { limits: Limits, reason: Reason, byte: usize, column: usize }{
+            .{ .limits = .{ .token = 4 }, .reason = .token_budget, .byte = 11, .column = 4 },
+            .{ .limits = .{ .token = 4, .bytes = 10 }, .reason = .byte_budget, .byte = 10, .column = 3 },
+            .{ .limits = .{ .bytes = 8 }, .reason = .byte_budget, .byte = 8, .column = 1 },
+        }) |case| {
+            var fixed = std.Io.Reader.fixed(input);
+            var buffer: [64]u8 = undefined;
+            var limited = fixed.limited(.unlimited, buffer[0..size]);
+            var parser: Parser = .{ .reader = &limited.interface, .limits = case.limits };
+            try std.testing.expectError(error.InvalidPgn, parser.next(std.testing.allocator));
+            try std.testing.expectEqual(case.reason, parser.diagnostic.?.reason);
+            try std.testing.expectEqual(Location{ .byte = case.byte, .line = 2, .column = case.column }, parser.diagnostic.?.location);
+        }
     }
 }

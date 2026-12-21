@@ -27,7 +27,6 @@ pub fn main(init: std.process.Init) !void {
     defer output.deinit();
     try pgn.write(game, &output.writer);
 
-    // Check that the re-exported PGN still has both branches and the annotation.
     var exported = std.Io.Reader.fixed(output.written());
     var verifier: pgn.Parser = .{ .reader = &exported };
     var roundtrip = (try verifier.next(allocator)) orelse return error.EmptyPgn;

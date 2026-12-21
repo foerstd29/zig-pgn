@@ -198,6 +198,72 @@ const castles = [4]Castle{
     .{ .flag = 8, .king = 60, .rook = 56, .transit = 59, .destination = 58, .extra = bit(57) },
 };
 
+const Threats = struct {
+    by: Color,
+    orthogonal: Bitboard,
+    diagonal: Bitboard,
+    knights: Bitboard,
+    pawns: Bitboard,
+    king: Bitboard,
+
+    fn init(position: *const Position, by: Color) Threats {
+        const enemy = position.colors[@backingInt(by)];
+        const queens = position.kinds[@backingInt(Kind.queen)];
+        return .{
+            .by = by,
+            .orthogonal = enemy & (position.kinds[@backingInt(Kind.rook)] | queens),
+            .diagonal = enemy & (position.kinds[@backingInt(Kind.bishop)] | queens),
+            .knights = enemy & position.kinds[@backingInt(Kind.knight)],
+            .pawns = enemy & position.kinds[@backingInt(Kind.pawn)],
+            .king = enemy & position.kinds[@backingInt(Kind.king)],
+        };
+    }
+
+    fn leaps(self: Threats, square: Square) Bitboard {
+        return (knightMask(square) & self.knights) |
+            (pawnMask(square, self.by.other()) & self.pawns) |
+            (kingMask(square) & self.king);
+    }
+
+    // A surviving slider keeps blockers nonempty after removing the first friendly piece.
+    fn first(blockers: Bitboard, comptime dir: u3) Bitboard {
+        std.debug.assert(blockers != 0);
+        return if (([_]bool{ true, false, true, false, true, true, false, false })[dir])
+            blockers & (0 -% blockers)
+        else
+            bit(@intCast(63 - @clz(blockers)));
+    }
+
+    // Occupancy is post-move; removed bits exclude captures from the pre-move enemy sets.
+    fn isAttacked(self: Threats, square: Square, occupancy: Bitboard, removed: Bitboard) bool {
+        if (self.leaps(square) & ~removed != 0) return true;
+        inline for (0..8) |dir| {
+            const line = rays[square][dir];
+            const sliders = (if (dir < 4) self.orthogonal else self.diagonal) & line & ~removed;
+            if (sliders != 0 and first(line & occupancy, dir) & sliders != 0) return true;
+        }
+        return false;
+    }
+
+    const Tactics = struct { checkers: Bitboard, pinned: Bitboard };
+
+    fn tactics(self: Threats, square: Square, own: Bitboard, occupancy: Bitboard) Tactics {
+        var result: Tactics = .{ .checkers = self.leaps(square), .pinned = 0 };
+        inline for (0..8) |dir| {
+            const line = rays[square][dir];
+            const sliders = (if (dir < 4) self.orthogonal else self.diagonal) & line;
+            if (sliders != 0) {
+                const blockers = line & occupancy;
+                const nearest = first(blockers, dir);
+                result.checkers |= nearest & sliders;
+                if (nearest & own != 0 and first(blockers & ~nearest, dir) & sliders != 0)
+                    result.pinned |= nearest;
+            }
+        }
+        return result;
+    }
+};
+
 pub const Position = struct {
     board: [64]?Piece = @splat(null),
     colors: [2]Bitboard = @splat(0),
@@ -209,7 +275,8 @@ pub const Position = struct {
     fullmove: u32 = 1,
 
     pub fn start() Position {
-        return fromFen(START) catch unreachable;
+        @setEvalBranchQuota(20000);
+        return comptime fromFen(START) catch unreachable;
     }
 
     fn set(self: *Position, square: Square, piece: ?Piece) void {
@@ -271,81 +338,97 @@ pub const Position = struct {
         return result;
     }
 
-    fn pseudo(self: Position) Moves {
+    pub fn legalMoves(self: Position) Moves {
         var result: Moves = .{};
         const occupied_mask = self.occupied();
         const own = self.colors[@backingInt(self.turn)];
-        const enemy = self.colors[@backingInt(self.turn.other())] & ~self.of(self.turn.other(), .king);
+        const opponent = self.turn.other();
+        const enemy_king = self.of(opponent, .king);
+        const enemy = self.colors[@backingInt(opponent)] & ~enemy_king;
+        const forbidden = own | enemy_king;
+        const threats = Threats.init(&self, opponent);
+        const king_square = self.king(self.turn);
+        const tactics = threats.tactics(king_square, own, occupied_mask);
         const forward: i8 = if (self.turn == .white) 1 else -1;
         const initial_rank: Square = if (self.turn == .white) 1 else 6;
+        const ep_square = if (self.ep) |ep| bit(ep) else 0;
+
         var origins = own;
         while (origins != 0) {
             const from = pop(&origins);
+            const from_bit = bit(from);
+            const vacant = occupied_mask & ~from_bit;
+            const king_move = from == king_square;
+            // A normal move outside check can expose the king only by
+            // vacating a pinned square. A king move changes the safe square.
+            const needs_probe = tactics.checkers != 0 or king_move or tactics.pinned & from_bit != 0;
             const piece = self.board[from].?;
             var destinations: Bitboard = 0;
             switch (piece.kind) {
                 .pawn => {
+                    // External iteration expects single push, double push, then
+                    // captures in ascending square order for each pawn.
                     if (step(from, 0, forward)) |one| {
                         if (occupied_mask & bit(one) == 0) {
-                            result.addPawn(from, one);
+                            if (!needs_probe or !threats.isAttacked(king_square, vacant | bit(one), 0))
+                                result.addPawn(from, one);
                             if (from / 8 == initial_rank) {
                                 const two = step(one, 0, forward).?;
-                                if (occupied_mask & bit(two) == 0) result.addPawn(from, two);
+                                if (occupied_mask & bit(two) == 0 and
+                                    (!needs_probe or !threats.isAttacked(king_square, vacant | bit(two), 0)))
+                                    result.addPawn(from, two);
                             }
                         }
                     }
-                    var captures_mask = pawnMask(from, self.turn) & (enemy | if (self.ep) |ep| bit(ep) else 0);
-                    while (captures_mask != 0) result.addPawn(from, pop(&captures_mask));
+                    var captures_mask = pawnMask(from, self.turn) & (enemy | ep_square);
+                    while (captures_mask != 0) {
+                        const to = pop(&captures_mask);
+                        const to_bit = bit(to);
+                        const en_passant = ep_square == to_bit and occupied_mask & to_bit == 0;
+                        // En passant opens a second square and can expose a ray
+                        // even when moving a pawn that is not pinned.
+                        if (needs_probe or en_passant) {
+                            const removed = if (en_passant) bit(from / 8 * 8 + to % 8) else to_bit;
+                            const after = (vacant & ~removed) | to_bit;
+                            if (threats.isAttacked(king_square, after, removed)) continue;
+                        }
+                        result.addPawn(from, to);
+                    }
                     continue;
                 },
                 .knight => destinations = knightMask(from),
                 .king => destinations = kingMask(from),
-                .rook, .bishop, .queen => {
-                    const first: usize = if (piece.kind == .bishop) 4 else 0;
-                    const last: usize = if (piece.kind == .rook) 4 else 8;
-                    for (first..last) |i| destinations |= ray(from, @intCast(i), occupied_mask);
+                .rook => {
+                    inline for (0..4) |dir| destinations |= ray(from, dir, occupied_mask);
+                },
+                .bishop => {
+                    inline for (4..8) |dir| destinations |= ray(from, dir, occupied_mask);
+                },
+                .queen => {
+                    inline for (0..8) |dir| destinations |= ray(from, dir, occupied_mask);
                 },
             }
-            destinations &= ~(own | self.of(self.turn.other(), .king));
-            while (destinations != 0) result.add(.{ .from = from, .to = pop(&destinations) });
+            destinations &= ~forbidden;
+            while (destinations != 0) {
+                const to = pop(&destinations);
+                const to_bit = bit(to);
+                if (needs_probe and threats.isAttacked(if (king_move) to else king_square, vacant | to_bit, to_bit))
+                    continue;
+                result.add(.{ .from = from, .to = to });
+            }
         }
-        if (self.castling != 0 and !self.inCheck()) {
+        if (self.castling != 0 and tactics.checkers == 0) {
             for (castles) |castle| {
-                if (self.castling & castle.flag == 0 or self.king(self.turn) != castle.king) continue;
+                if (self.castling & castle.flag == 0 or king_square != castle.king) continue;
                 if (occupied_mask & (bit(castle.destination) | bit(castle.transit) | castle.extra) != 0) continue;
-                if (self.attackersWith(castle.transit, self.turn.other(), occupied_mask & ~bit(castle.king)) != 0) continue;
-                result.add(.{ .from = castle.king, .to = castle.destination });
+                if (threats.isAttacked(castle.transit, occupied_mask & ~bit(king_square), 0)) continue;
+                const move: Move = .{ .from = king_square, .to = castle.destination };
+                // The rook relocation can change attacks on the destination.
+                var copy = self;
+                _ = copy.applyLegal(move);
+                if (copy.checking(self.turn) == 0) result.add(move);
             }
         }
-        return result;
-    }
-
-    pub fn legalMoves(self: Position) Moves {
-        var result = self.pseudo();
-        var copy = self;
-        var count: usize = 0;
-        // Outside check a normal non-king move leaves its destination occupied,
-        // so it can only expose our king by vacating a pinned origin. A king
-        // move changes the square that must be safe (including during castling).
-        const checked = self.inCheck();
-        const exceptional = self.of(self.turn, .king) | self.pinned(self.turn);
-        for (result.slice()) |move| {
-            // En passant also clears a square other than the move's origin,
-            // so it can open an attack even when the pawn is not pinned.
-            const ep_capture = self.ep == move.to and self.board[move.from].?.kind == .pawn and self.board[move.to] == null and move.from % 8 != move.to % 8;
-            const requires_probe = checked or (bit(move.from) & exceptional != 0) or ep_capture;
-            var safe = true;
-            if (requires_probe) {
-                const undo = copy.applyLegal(move);
-                safe = copy.checking(self.turn) == 0;
-                copy.unmake(move, undo);
-            }
-            if (safe) {
-                result.entries[count] = move;
-                count += 1;
-            }
-        }
-        result.len = count;
         return result;
     }
 
@@ -441,6 +524,15 @@ pub const Position = struct {
         return null;
     }
 
+    const fen_pieces: [256]?Piece = blk: {
+        var table: [256]?Piece = @splat(null);
+        for ("pnbrqk", 0..) |symbol, kind| {
+            table[symbol] = .{ .color = .black, .kind = @fromBackingInt(@intCast(kind)) };
+            table[std.ascii.toUpper(symbol)] = .{ .color = .white, .kind = @fromBackingInt(@intCast(kind)) };
+        }
+        break :blk table;
+    };
+
     pub fn fromFen(input: []const u8) !Position {
         if (input.len > 128) return error.InvalidFen;
         var fields = std.mem.tokenizeAny(u8, input, " \t\r\n");
@@ -463,11 +555,13 @@ pub const Position = struct {
                 },
                 else => {
                     if (file >= 8) return error.InvalidFen;
-                    const kind_index = std.mem.indexOfScalar(u8, "pnbrqk", std.ascii.toLower(byte)) orelse return error.InvalidFen;
-                    const color: Color = if (std.ascii.isUpper(byte)) .white else .black;
-                    const kind: Kind = @fromBackingInt(@intCast(kind_index));
-                    if (kind == .pawn and (rank == 0 or rank == 7)) return error.InvalidFen;
-                    position.set(@intCast(rank * 8 + file), .{ .color = color, .kind = kind });
+                    const piece = fen_pieces[byte] orelse return error.InvalidFen;
+                    if (piece.kind == .pawn and (rank == 0 or rank == 7)) return error.InvalidFen;
+                    // The square is initially empty, so no old piece masks need clearing.
+                    const square: Square = @intCast(rank * 8 + file);
+                    position.board[square] = piece;
+                    position.colors[@backingInt(piece.color)] |= bit(square);
+                    position.kinds[@backingInt(piece.kind)] |= bit(square);
                     file += 1;
                 },
             }
@@ -554,9 +648,12 @@ pub const Position = struct {
         out.len += (std.fmt.bufPrint(out.bytes[out.len..], " {d} {d}", .{ self.halfmove, self.fullmove }) catch unreachable).len;
         return out;
     }
+    fn hashCanonicalKey(key_text: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, key_text);
+    }
     pub fn hash(self: Position) u64 {
         const normal = self.key();
-        return std.hash.Wyhash.hash(0, normal.slice());
+        return hashCanonicalKey(normal.slice());
     }
 };
 
@@ -571,6 +668,27 @@ pub fn perft(position: *Position, depth: u8) u64 {
         position.unmake(move, undo);
     }
     return total;
+}
+
+test "initial position, FEN piece decoding, and history keys preserve public semantics" {
+    const initial = Position.start();
+    try std.testing.expectEqualDeep(try Position.fromFen(START), initial);
+    for ([_]u8{ 0, 'X', 'x', 0x80, 0xff }) |invalid| {
+        const prefix = "7k/8/8/8/8/8/8/3K";
+        var malformed = (prefix ++ "R3 w - -").*;
+        malformed[prefix.len] = invalid;
+        try std.testing.expectError(error.InvalidFen, Position.fromFen(&malformed));
+    }
+    const allocator = std.testing.allocator;
+    var history = try History.init(allocator, initial);
+    defer history.deinit(allocator);
+    const mv = try Move.parse("e2e4");
+    try history.push(allocator, mv);
+    const key = history.position.key();
+    try std.testing.expectEqualStrings(key.slice(), history.keyAt(1).?);
+    try std.testing.expectEqual(history.position.hash(), history.entries.items[1].hash);
+    history.position = try Position.fromFen("7k/8/8/8/8/8/8/K7 w - -");
+    try std.testing.expectEqual(@as(usize, 0), history.repetitions());
 }
 
 test "coordinates, pieces and geometry" {
@@ -663,12 +781,18 @@ fn sanWithMoves(position: Position, move: Move, moves: []const Move) San {
             var disambiguate = false;
             var same_file = false;
             var same_rank = false;
-            for (moves) |other| {
+            const peers = position.of(piece.color, piece.kind) & ~bit(move.from);
+            const possible = switch (piece.kind) {
+                .knight => peers & knightMask(move.to),
+                .king => peers & kingMask(move.to),
+                else => peers,
+            };
+            if (possible != 0) for (moves) |other| {
                 if (other.from == move.from or other.to != move.to or position.board[other.from].?.kind != piece.kind) continue;
                 disambiguate = true;
                 same_file = same_file or other.from % 8 == move.from % 8;
                 same_rank = same_rank or other.from / 8 == move.from / 8;
-            }
+            };
             if (disambiguate) {
                 if (!same_file or same_rank) out.push(origin[0]);
                 if (same_file) out.push(origin[1]);
@@ -697,12 +821,71 @@ pub fn formatSan(position: Position, move: Move) !San {
 
 pub fn parseSan(position: Position, text: []const u8) !Move {
     if (text.len < 2 or text.len > 9) return error.InvalidSan;
+    // The destination and piece only narrow candidates; the final canonical match decides.
+    var body = text;
+    if (body[body.len - 1] == '+' or body[body.len - 1] == '#') body = body[0 .. body.len - 1];
+    const castle = body[0] == 'O';
+    const kind: Kind = switch (body[0]) {
+        'a'...'h' => .pawn,
+        'N' => .knight,
+        'B' => .bishop,
+        'R' => .rook,
+        'Q' => .queen,
+        'K', 'O' => .king,
+        else => return error.InvalidSan,
+    };
+    var promotion: ?Kind = null;
+    const dest: ?Square = if (castle) blk: {
+        if (!std.mem.eql(u8, body, "O-O") and !std.mem.eql(u8, body, "O-O-O")) return error.InvalidSan;
+        break :blk null;
+    } else blk: {
+        if (body.len >= 4 and body[body.len - 2] == '=') {
+            promotion = switch (body[body.len - 1]) {
+                'N' => .knight,
+                'B' => .bishop,
+                'R' => .rook,
+                'Q' => .queen,
+                else => return error.InvalidSan,
+            };
+            body = body[0 .. body.len - 2];
+        }
+        if (body.len < 2) return error.InvalidSan;
+        break :blk parseSquare(body[body.len - 2 ..]) catch return error.InvalidSan;
+    };
+    const pieces = position.of(position.turn, kind);
     const moves = position.legalMoves();
     for (moves.slice()) |move| {
+        if (dest) |square| {
+            if (move.to != square) continue;
+        } else if (@abs(@as(i8, move.to) - @as(i8, move.from)) != 2) continue;
+        if (move.promote != promotion or pieces & bit(move.from) == 0) continue;
         const san = sanWithMoves(position, move, moves.slice());
         if (std.mem.eql(u8, san.slice(), text)) return move;
     }
     return error.InvalidSan;
+}
+
+test "strict SAN candidate filtering retains full disambiguation and exact suffixes" {
+    const triple = try Position.fromFen("8/7k/8/8/8/Q7/8/Q1Q1K3 w - -");
+    try std.testing.expectEqualDeep(try Move.parse("a1c3"), try parseSan(triple, "Qa1c3"));
+    for ([_][]const u8{ "Qc3", "Qac3", "Q1c3", "Qa1xc3" }) |token|
+        try std.testing.expectError(error.InvalidSan, parseSan(triple, token));
+
+    const capture = try Position.fromFen("1n5k/P7/8/8/8/8/8/4K3 w - -");
+    try std.testing.expectEqualDeep(try Move.parse("a7b8q"), try parseSan(capture, "axb8=Q+"));
+    try std.testing.expectEqualDeep(try Move.parse("a7b8n"), try parseSan(capture, "axb8=N"));
+    for ([_][]const u8{ "axb8=Q", "b8=Q+", "axb8=q+", "axb8=N+" }) |token|
+        try std.testing.expectError(error.InvalidSan, parseSan(capture, token));
+
+    const mate = try Position.fromFen("7k/8/6K1/8/8/8/8/4Q3 w - -");
+    try std.testing.expectEqualDeep(try Move.parse("e1e8"), try parseSan(mate, "Qe8#"));
+    try std.testing.expectError(error.InvalidSan, parseSan(mate, "Qe8+"));
+    try std.testing.expectError(error.InvalidSan, parseSan(mate, "Qe8"));
+
+    const castles_pos = try Position.fromFen("4k2r/8/8/8/8/8/8/R3K2R w KQk -");
+    try std.testing.expectEqualDeep(try Move.parse("e1c1"), try parseSan(castles_pos, "O-O-O"));
+    try std.testing.expectError(error.InvalidSan, parseSan(castles_pos, "0-0-0"));
+    try std.testing.expectError(error.InvalidSan, parseSan(castles_pos, "O-O#"));
 }
 
 /// Returns one SAN per input move. On error the caller can inspect failure_ply.
@@ -771,7 +954,8 @@ pub const History = struct {
 
     pub fn init(allocator: std.mem.Allocator, position: Position) !History {
         var self: History = .{ .position = position };
-        try self.entries.append(allocator, .{ .key = position.key(), .hash = position.hash(), .step = null });
+        const key = position.key();
+        try self.entries.append(allocator, .{ .key = key, .hash = Position.hashCanonicalKey(key.slice()), .step = null });
         return self;
     }
     pub fn deinit(self: *History, allocator: std.mem.Allocator) void {
@@ -781,9 +965,10 @@ pub const History = struct {
     pub fn push(self: *History, allocator: std.mem.Allocator, move: Move) !void {
         const undo = try self.position.make(move);
         errdefer self.position.unmake(move, undo);
+        const key = self.position.key();
         try self.entries.append(allocator, .{
-            .key = self.position.key(),
-            .hash = self.position.hash(),
+            .key = key,
+            .hash = Position.hashCanonicalKey(key.slice()),
             .step = .{ .move = move, .undo = undo },
         });
     }
@@ -795,7 +980,7 @@ pub const History = struct {
     }
     pub fn repetitions(self: History) usize {
         const key = self.position.key();
-        const hash = self.position.hash();
+        const hash = Position.hashCanonicalKey(key.slice());
         var count: usize = 0;
         for (self.entries.items) |*entry| {
             if (entry.hash == hash and std.mem.eql(u8, entry.key.slice(), key.slice())) count += 1;
