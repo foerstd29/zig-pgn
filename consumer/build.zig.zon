@@ -1,0 +1,8 @@
+.{
+    .name = .zig_pgn_consumer,
+    .version = "0.1.0",
+    .fingerprint = 0x1ed18724566144f2,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .zig_pgn = .{ .path = ".." } },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}

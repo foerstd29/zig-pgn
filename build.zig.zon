@@ -1,0 +1,7 @@
+.{
+    .name = .zig_pgn,
+    .version = "0.1.0",
+    .fingerprint = 0x96b4634f30fe47cf,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "consumer", "README.md", "PROVENANCE.md" },
+}
